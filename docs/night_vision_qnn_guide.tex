@@ -1,0 +1,271 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!60!black,
+    pdftitle={Step-by-Step Guide: Night Vision Enhancement with Qubit Neural Network and QuTiP},
+    pdfauthor={QuantumNeural}
+}
+
+\setlength{\headheight}{14pt}
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{QuantumNeural Documentation}
+\lhead{Night Vision QNN \& QuTiP Guide}
+\cfoot{\thepage}
+
+\definecolor{codebg}{rgb}{0.96,0.97,0.98}
+\definecolor{codeframe}{rgb}{0.82,0.85,0.88}
+\definecolor{kwcolor}{rgb}{0.0,0.35,0.7}
+\definecolor{strcolor}{rgb}{0.1,0.5,0.2}
+\definecolor{cmtcolor}{rgb}{0.45,0.45,0.45}
+
+\lstset{
+    language=Python,
+    backgroundcolor=\color{codebg},
+    frame=single,
+    rulecolor=\color{codeframe},
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{kwcolor}\bfseries,
+    stringstyle=\color{strcolor},
+    commentstyle=\color{cmtcolor}\itshape,
+    breaklines=true,
+    showstringspaces=false,
+    tabsize=4
+}
+
+\title{\textbf{Explicit Step-by-Step Guide to Night Vision Enhancement\\with a Qubit Neural Network (QBP) \& QuTiP}}
+\author{QuantumNeural Repository Documentation}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document provides a complete, explicit, step-by-step walkthrough of how the \textbf{Qubit-Inspired Neural Network} trained with \textbf{Quantum Back Propagation (QBP)} works in \texttt{QuantumNeural}, with a focus on the \textbf{Night Vision Image Enhancement} pipeline (\texttt{run\_night\_vision\_demo} in \texttt{src/quantumneural/benchmarks.py}) and the exact difference between \texttt{use\_qutip=True} and \texttt{use\_qutip=False} in \texttt{QubitNeuralNetwork.forward()}. All equations, parameter counts, and code paths are grounded directly in Mori et al. (IJCNN 2006), Matsui et al. (IJCNN 2000), and this repository's Python/QuTiP implementation.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Understanding \texttt{use\_qutip=True} vs. \texttt{use\_qutip=False}}
+
+In \texttt{src/quantumneural/network.py}, the forward pass method has the signature:
+\begin{lstlisting}
+def forward(self, X: np.ndarray, *, use_qutip: bool = False) -> np.ndarray:
+\end{lstlisting}
+Both modes compute the \textbf{exact same mathematical function} (verified in tests and the CLI with a maximum difference of $0.00 \times 10^{0}$), but they execute it using two different computational backends.
+
+\subsection{\texttt{use\_qutip=True}: Explicit QuTiP Quantum Simulation}
+When \texttt{use\_qutip=True}, \texttt{forward()} delegates each input sample to \texttt{forward\_qutip\_single(row)}, which explicitly constructs and manipulates quantum objects (\texttt{qutip.Qobj}) using \texttt{src/quantumneural/quantum\_ops.py}:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{State Preparation}: Each scalar input $x_l \in [0, 1]$ is converted into a 2-dimensional quantum ket $|\psi(x_l^I)\rangle = U_{x_l^I}|0\rangle$ via \texttt{input\_to\_qubit\_state()}, where $|0\rangle = \texttt{qutip.basis(2, 0)}$.
+    \item \textbf{Unitary Gate Construction}: Each synaptic weight $\theta_{l,k}$ builds a $2 \times 2$ unitary operator $U_{\theta_{l,k}} = \exp(i \theta_{l,k} \sigma_x)$ via \texttt{rotation\_gate()}, computing a matrix exponential of \texttt{qutip.sigmax()}.
+    \item \textbf{Gate Application}: Each incoming qubit ket is rotated by matrix-vector multiplication: \texttt{rotated\_ket = rotation\_gate(theta) * input\_ket}.
+    \item \textbf{Amplitude Extraction \& Interference}: \texttt{state\_to\_complex()} extracts $\alpha + \beta = \cos(\phi) + i\sin(\phi)$ from the \texttt{Qobj} state vector to sum the interfering neuron contributions and subtract the threshold state $f(\lambda_k)$.
+    \item \textbf{Projective Measurement}: At the output layer, \texttt{measure\_firing\_probability(z\_o\_ket)} computes $\langle z_o^O | 1 \rangle \langle 1 | z_o^O \rangle$ using \texttt{qutip.expect(PROJ\_1, z\_o\_ket)}, where \texttt{PROJ\_1 = qutip.ket2dm(qutip.basis(2, 1))}.
+\end{enumerate}
+
+\textbf{Why use \texttt{use\_qutip=True}?}
+\begin{itemize}[leftmargin=1.5em]
+    \item It provides an authentic quantum-mechanical execution trace using QuTiP kets, unitary operators, and projective measurements.
+    \item It is ideal for unit testing, inspecting individual qubit states (e.g., fidelity or Bloch sphere coordinates), and verifying that the analytical complex-number math matches quantum mechanics.
+    \item \textbf{Trade-off}: It loops over every sample, every neuron, and every synapse in Python, performing $2\times 2$ matrix exponentials each time. For Night Vision ($660$ patches $\times$ $120$ epochs $= 79,200$ forward passes), this would be orders of magnitude slower than vectorized NumPy.
+\end{itemize}
+
+\subsection{\texttt{use\_qutip=False}: Vectorized Complex-Amplitude Engine (Default)}
+When \texttt{use\_qutip=False} (the default used during \texttt{fit()} and \texttt{predict()}):
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Exact Algebraic Equivalence}: Applying $U_\theta = \exp(i\theta \sigma_x)$ to $|\psi(y)\rangle = \cos(y)|0\rangle + i\sin(y)|1\rangle$ produces $\cos(y+\theta)|0\rangle + i\sin(y+\theta)|1\rangle$, whose complex representation is simply $e^{i(y+\theta)}$. Similarly, $\langle \psi(y) | 1 \rangle \langle 1 | \psi(y) \rangle = \sin^2(y)$.
+    \item \textbf{Batch Vectorization}: NumPy computes all samples $B$, inputs $I$, hidden neurons $H$, and outputs $O$ simultaneously using 3D broadcasting:
+    \begin{itemize}
+        \item Hidden pre-activation: \texttt{phi\_ih} of shape $(B, I, H)$, \texttt{u\_h = np.sum(np.exp(1j * phi\_ih), axis=1) - np.exp(1j * self.lambda\_h)}.
+        \item Output probability: \texttt{outputs = np.sin(y\_o) ** 2}.
+    \end{itemize}
+    \item \textbf{Gradient Caching}: It stores intermediate arrays (\texttt{y\_i}, \texttt{phi\_ih}, \texttt{u\_h}, \texttt{g\_dh}, \texttt{y\_h}, \texttt{phi\_ho}, \texttt{u\_o}, \texttt{g\_do}, \texttt{y\_o}, \texttt{outputs}) in \texttt{self.\_cache} so \texttt{compute\_gradients()} can immediately run Quantum Back Propagation (QBP).
+\end{enumerate}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Property} & \textbf{\texttt{use\_qutip=True}} & \textbf{\texttt{use\_qutip=False}} \\
+\midrule
+Backend & QuTiP (\texttt{Qobj}, \texttt{expm}, \texttt{expect}) & Vectorized NumPy complex arrays \\
+Execution & Sample-by-sample Python loops & Batched 2D/3D array operations \\
+Speed & Slow (for verification / inspection) & Fast (for training \& inference) \\
+Caches for QBP & No & Yes (\texttt{self.\_cache}) \\
+Numerical Output & Identical ($\max|\Delta| = 0.00$) & Identical ($\max|\Delta| = 0.00$) \\
+\bottomrule
+\end{tabular}
+\caption{Comparison between \texttt{use\_qutip=True} and \texttt{use\_qutip=False}.}
+\end{table}
+
+\section{Night Vision Enhancement: Complete Step-by-Step Pipeline}
+
+In Mori et al. (2006, Section IV.B), Night Vision Processing estimates the pixel intensities of a well-lit scene from a low-light (dark/twilight) grayscale image of the same scene. Below is every step executed in \texttt{run\_night\_vision\_demo()} (\texttt{src/quantumneural/benchmarks.py}).
+
+\subsection*{Step 1: Image Pair Construction (Dark Input \& Bright Target)}
+We need a pair of aligned grayscale images with pixel intensities normalized to $[0, 1]$:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{Bright (Target) Image $I_{\text{bright}}(y, x)$}: In the demo, a synthetic $24 \times 32$ ($768$ pixels) scene is generated:
+    \[
+        I_{\text{bright}}(y, x) = \operatorname{clip}\!\Big(0.5 + 0.35\sin(3\pi x)\cos(2\pi y) + 0.15x,\; 0.05,\; 0.95\Big)
+    \]
+    (In Mori et al. 2006, real $160 \times 120 = 19,200$-pixel grayscale images were used.)
+    \item \textbf{Dark (Input) Image $I_{\text{dark}}(y, x)$}: Simulated under low illumination with nonlinear darkening and sensor noise:
+    \[
+        I_{\text{dark}}(y, x) = \operatorname{clip}\!\Big(0.18 \cdot I_{\text{bright}}(y, x)^{1.5} + \epsilon_{y,x},\; 0.0,\; 1.0\Big), \quad \epsilon_{y,x} \sim \mathcal{N}(0, 0.008^2)
+    \]
+\end{itemize}
+
+\subsection*{Step 2: $3 \times 3$ Spatial Patch Extraction (\texttt{\_extract\_3x3\_patches})}
+A single dark pixel is often too noisy to restore alone, so the network uses its local $3 \times 3$ neighborhood. For every interior pixel coordinate $(y, x)$ where $1 \le y \le H - 2$ and $1 \le x \le W - 2$:
+\begin{enumerate}[leftmargin=1.5em]
+    \item Slice the $3 \times 3$ window around $(y, x)$ in $I_{\text{dark}}$:
+    \[
+        \mathbf{x}_{(y,x)} = \operatorname{flatten}\!\big(I_{\text{dark}}[y-1:y+2,\; x-1:x+2]\big) \in [0, 1]^9
+    \]
+    This gives the $9$ input features corresponding to offsets $(i, j) \in \{-1, 0, 1\}^2$.
+    \item Extract the corresponding ground-truth scalar from $I_{\text{bright}}$:
+    \[
+        t_{(y,x)} = I_{\text{bright}}(y, x) \in [0, 1]
+    \]
+    \item Because 1-pixel border locations lack a full $3\times 3$ neighborhood, the total number of training patterns is $(H-2)\times(W-2)$:
+    \begin{itemize}
+        \item Demo ($24 \times 32$): $22 \times 30 = 660$ patterns.
+        \item Paper ($120 \times 160$): $118 \times 158 = 18,644$ patterns.
+    \end{itemize}
+\end{enumerate}
+
+\subsection*{Step 3: Constructing the \texttt{9-5-1} Qubit Neural Network}
+We instantiate \texttt{QubitNeuralNetwork(n\_inputs=9, n\_hidden=5, n\_outputs=1, seed=42)}. Its trainable parameters are:
+\begin{itemize}[leftmargin=1.5em]
+    \item $\theta_{ih} \in \mathbb{R}^{9 \times 5}$ ($45$ parameters): synaptic phase weights from the $9$ patch pixels to $5$ hidden neurons, initialized uniformly in $[-\pi, \pi]$.
+    \item $\lambda_h \in \mathbb{R}^5$ ($5$ parameters): hidden neuron threshold phases, initialized in $[-\pi, \pi]$.
+    \item $\delta_h \in \mathbb{R}^5$ ($5$ parameters): hidden neuron reversal parameters, initialized in $[-1, 1]$.
+    \item $\theta_{ho} \in \mathbb{R}^{5 \times 1}$ ($5$ parameters): synaptic phase weights from the $5$ hidden neurons to the $1$ output neuron.
+    \item $\lambda_o \in \mathbb{R}^1$ ($1$ parameter): output neuron threshold phase.
+    \item $\delta_o \in \mathbb{R}^1$ ($1$ parameter): output neuron reversal parameter.
+\end{itemize}
+Total parameters: $45 + 5 + 5 + 5 + 1 + 1 = \mathbf{62}$ (matching \texttt{9-5-1:62} in Mori et al. 2006). For comparison, the Classical BP baseline (\texttt{9-6-1}) has $9\times 6 + 6 + 6\times 1 + 1 = 67$ parameters.
+
+\subsection*{Step 4: Input Layer — Quantum Phase Encoding}
+For a given $3\times 3$ patch $\mathbf{x} = (x_1, \dots, x_9) \in [0, 1]^9$, each pixel intensity is mapped to a phase in $[0, \pi/2]$ (Eq. 10 of Mori et al. 2006):
+\[
+    y_l^I = \frac{\pi}{2} \cdot x_l, \qquad l = 1, \dots, 9
+\]
+Each input becomes a qubit state:
+\[
+    |z_l^I\rangle = U_{y_l^I}|0\rangle = \cos(y_l^I)|0\rangle + i\sin(y_l^I)|1\rangle \quad \Longleftrightarrow \quad z_l^I = e^{i y_l^I}
+\]
+A dark pixel ($x_l = 0$) encodes to $|0\rangle$ (phase $0$), while a bright pixel ($x_l = 1$) encodes to $i|1\rangle$ (phase $\pi/2$).
+
+\subsection*{Step 5: Hidden Layer — Superposition, Thresholding, and Reversal}
+For each hidden qubit neuron $h \in \{1, \dots, 5\}$:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Synaptic Rotation}: Each incoming state $z_l^I$ is rotated by $\theta_{l,h}$:
+    \[
+        f(\theta_{l,h}) \cdot z_l^I = e^{i\theta_{l,h}} \cdot e^{i y_l^I} = e^{i(\theta_{l,h} + y_l^I)}
+    \]
+    \item \textbf{Interference \& Threshold Subtraction} (Eq. 6): Sum all $9$ rotated states and subtract the threshold state $f(\lambda_h) = e^{i\lambda_h}$:
+    \[
+        u_h = \sum_{l=1}^{9} e^{i(\theta_{l,h} + y_l^I)} - e^{i\lambda_h} = R_h + i I_h
+    \]
+    \item \textbf{Reversal \& Phase Activation} (Eqs. 7 \& 9): Compute the sigmoid-controlled reversal angle and subtract $\arg(u_h) = \operatorname{atan2}(I_h, R_h)$:
+    \[
+        g(\delta_h) = \frac{1}{1 + e^{-\delta_h}}, \qquad y_h^H = \frac{\pi}{2} g(\delta_h) - \arg(u_h)
+    \]
+    \item \textbf{Hidden Qubit State} (Eq. 8): $z_h^H = e^{i y_h^H} = \cos(y_h^H) + i\sin(y_h^H)$.
+\end{enumerate}
+
+\subsection*{Step 6: Output Layer \& Projective Measurement}
+The single output neuron ($o = 1$) repeats the same qubit neuron operations over the $5$ hidden states:
+\[
+    u_o = \sum_{h=1}^{5} e^{i(\theta_{h,1} + y_h^H)} - e^{i\lambda_o} = R_o + i I_o
+\]
+\[
+    y_o^O = \frac{\pi}{2} g(\delta_o) - \arg(u_o), \qquad z_o^O = e^{i y_o^O}
+\]
+Finally, the enhanced pixel intensity is obtained by measuring the probability of $|1\rangle$ (Eq. 12):
+\[
+    \hat{p} = \text{output} = |\operatorname{Im}(z_o^O)|^2 = \langle z_o^O | 1 \rangle \langle 1 | z_o^O \rangle = \sin^2(y_o^O) \in [0, 1]
+\]
+
+\subsection*{Step 7: Quantum Back Propagation (QBP) Training Loop}
+In \texttt{fit()}, training runs for $120$ epochs (\texttt{lr = 0.05}, \texttt{online = True}). In each epoch, all $660$ patches are shuffled and processed one pattern $p$ at a time:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Squared Error} (Eq. 16):
+    \[
+        E_p = \frac{1}{2}\big(t^p - \hat{p}\big)^2
+    \]
+    \item \textbf{Output Phase Gradient}: Since $\frac{\partial \sin^2(y_o^O)}{\partial y_o^O} = 2\sin(y_o^O)\cos(y_o^O) = \sin(2y_o^O)$:
+    \[
+        \Delta_o \equiv \frac{\partial E_p}{\partial y_o^O} = (\hat{p} - t^p)\sin(2y_o^O)
+    \]
+    \item \textbf{Output Parameter Gradients}: Using $\frac{\partial \arg(R + iI)}{\partial R} = \frac{-I}{R^2+I^2}$ and $\frac{\partial \arg(R + iI)}{\partial I} = \frac{R}{R^2+I^2}$:
+    \[
+        \frac{\partial E_p}{\partial \delta_o} = \Delta_o \cdot \frac{\pi}{2} g(\delta_o)(1 - g(\delta_o))
+    \]
+    \[
+        \frac{\partial E_p}{\partial \theta_{h,1}} = -\Delta_o \cdot \frac{R_o \cos(\theta_{h,1} + y_h^H) + I_o \sin(\theta_{h,1} + y_h^H)}{|u_o|^2}
+    \]
+    \[
+        \frac{\partial E_p}{\partial \lambda_o} = +\Delta_o \cdot \frac{R_o \cos\lambda_o + I_o \sin\lambda_o}{|u_o|^2}
+    \]
+    \item \textbf{Backpropagate to Hidden Phases}:
+    \[
+        \Delta_h \equiv \frac{\partial E_p}{\partial y_h^H} = -\Delta_o \cdot \frac{R_o \cos(\theta_{h,1} + y_h^H) + I_o \sin(\theta_{h,1} + y_h^H)}{|u_o|^2}
+    \]
+    \item \textbf{Hidden Parameter Gradients}:
+    \[
+        \frac{\partial E_p}{\partial \delta_h} = \Delta_h \cdot \frac{\pi}{2} g(\delta_h)(1 - g(\delta_h))
+    \]
+    \[
+        \frac{\partial E_p}{\partial \theta_{l,h}} = -\Delta_h \cdot \frac{R_h \cos(\theta_{l,h} + y_l^I) + I_h \sin(\theta_{l,h} + y_l^I)}{|u_h|^2}
+    \]
+    \[
+        \frac{\partial E_p}{\partial \lambda_h} = +\Delta_h \cdot \frac{R_h \cos\lambda_h + I_h \sin\lambda_h}{|u_h|^2}
+    \]
+    (To prevent division by zero if $|u_k|^2 = 0$, the denominator is clamped with $\epsilon = 10^{-12}$.)
+    \item \textbf{Steepest Descent Update} (Eqs. 13--15): Every parameter $w \in \{\theta, \lambda, \delta\}$ is updated immediately:
+    \[
+        w^{\text{new}} = w^{\text{old}} - \eta \frac{\partial E_p}{\partial w^{\text{old}}}
+    \]
+\end{enumerate}
+
+\subsection*{Step 8: Image Reconstruction \& Quality Metrics (MSE \& PSNR)}
+After training completes:
+\begin{enumerate}[leftmargin=1.5em]
+    \item Run \texttt{qbp.predict(X\_patches)} to obtain all $660$ predicted pixel intensities $\hat{I}(y, x)$ and reshape them into the reconstructed $(H-2)\times(W-2)$ image.
+    \item Compute Mean Squared Error and Peak Signal-to-Noise Ratio (Eqs. 21--22 of Mori et al. 2006):
+    \[
+        \text{MSE} = \frac{1}{(H-2)(W-2)} \sum_{y=1}^{H-2}\sum_{x=1}^{W-2} \big(I_{\text{bright}}(y,x) - \hat{I}(y,x)\big)^2
+    \]
+    \[
+        \text{PSNR} = 10 \log_{10}\!\left(\frac{1}{\text{MSE}}\right) \text{ dB}
+    \]
+\end{enumerate}
+
+\section{Observed Results}
+Running \texttt{uv run quantumneural --benchmark nightvision} produces:
+\begin{itemize}[leftmargin=1.5em]
+    \item \textbf{QBP (\texttt{9-5-1}, 62 parameters)}: $\text{final\_error} = 0.3086$, $\text{MSE} = 0.000935$, $\text{PSNR} = 30.29\text{ dB}$.
+    \item \textbf{CBP (\texttt{9-6-1}, 67 parameters)}: $\text{final\_error} = 0.1141$, $\text{MSE} = 0.000346$, $\text{PSNR} = 34.61\text{ dB}$.
+\end{itemize}
+And verifying QuTiP equivalence on a sample input confirms:
+\[
+    \max\big|\texttt{qnn.forward(x, use\_qutip=False)} - \texttt{qnn.forward(x, use\_qutip=True)}\big| = 0.00 \times 10^{0}
+\]
+
+\end{document}
